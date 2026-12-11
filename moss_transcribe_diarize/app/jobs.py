@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import queue
 import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -21,8 +22,10 @@ from moss_transcribe_diarize.subtitle import (
     write_text,
 )
 
-from .ffmpeg import burn_ass_subtitles, detect_ffmpeg, probe_video_size
-from .model_runner import ModelRunner
+from moss_transcribe_diarize.transcript_parser import parse_transcript
+
+from .ffmpeg import burn_ass_subtitles, detect_ffmpeg, probe_media, probe_video_size
+from .model_runner import ModelRunner, TranscriptionResult
 
 
 TERMINAL_STATES = {"waiting_review", "done", "failed", "cancelled"}
@@ -372,6 +375,131 @@ class JobManager:
             except Exception:
                 continue
 
+    def _transcribe_job_media(self, job: JobRecord, update) -> TranscriptionResult:
+        """Transcribe long media in sequential five-minute audio chunks."""
+        source = Path(job.input_path)
+        tools = detect_ffmpeg()
+        if not tools.available:
+            return self.model_runner.transcribe(
+                source,
+                prompt=job.inference_prompt,
+                max_length=job.max_length,
+                max_new_tokens=job.max_new_tokens,
+                decoding=job.decoding,
+                temperature=job.temperature,
+                status_callback=update,
+            )
+
+        media_info = probe_media(source)
+        duration = float((media_info.get("format") or {}).get("duration") or 0.0)
+        has_audio = any(
+            stream.get("codec_type") == "audio"
+            for stream in media_info.get("streams", [])
+        )
+        chunk_seconds = 300
+        if duration <= chunk_seconds or not has_audio:
+            return self.model_runner.transcribe(
+                source,
+                prompt=job.inference_prompt,
+                max_length=job.max_length,
+                max_new_tokens=job.max_new_tokens,
+                decoding=job.decoding,
+                temperature=job.temperature,
+                status_callback=update,
+            )
+
+        chunk_dir = Path(job.job_dir) / "audio_chunks"
+        chunk_dir.mkdir(parents=True, exist_ok=True)
+        output_pattern = chunk_dir / "chunk_%04d.wav"
+        command = [
+            tools.ffmpeg,
+            "-y",
+            "-i",
+            str(source),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "segment",
+            "-segment_time",
+            str(chunk_seconds),
+            "-reset_timestamps",
+            "1",
+            str(output_pattern),
+        ]
+        subprocess.run(command, check=True, capture_output=True, text=True)
+        chunks = sorted(chunk_dir.glob("chunk_*.wav"))
+        if not chunks:
+            raise RuntimeError("FFmpeg did not produce any audio chunks.")
+
+        transcript_parts: list[str] = []
+        total_prompt_tokens = 0
+        total_generated_tokens = 0
+        total_elapsed = 0.0
+        next_speaker_id = 1
+
+        for chunk_index, chunk_path in enumerate(chunks):
+            def chunk_progress(
+                status: str,
+                progress: float | None,
+                generated_tokens: int | None = None,
+            ) -> None:
+                local_progress = max(0.0, min(1.0, (progress or 0.0) / 0.85))
+                overall_progress = 0.10 + 0.75 * (
+                    (chunk_index + local_progress) / len(chunks)
+                )
+                token_total = (
+                    total_generated_tokens + generated_tokens
+                    if generated_tokens is not None
+                    else None
+                )
+                update(status, overall_progress, token_total)
+
+            result = self.model_runner.transcribe(
+                chunk_path,
+                prompt=job.inference_prompt,
+                max_length=job.max_length,
+                max_new_tokens=job.max_new_tokens,
+                decoding=job.decoding,
+                temperature=job.temperature,
+                status_callback=chunk_progress,
+            )
+            total_prompt_tokens += result.prompt_len
+            total_generated_tokens += result.generated_tokens
+            total_elapsed += result.elapsed_sec
+
+            # Speaker labels are local to each independent model run. Give each
+            # chunk a distinct ID range rather than falsely merging identities.
+            speaker_map: dict[str, str] = {}
+            offset = chunk_index * chunk_seconds
+            for segment in parse_transcript(result.text):
+                if segment.speaker not in speaker_map:
+                    speaker_map[segment.speaker] = f"S{next_speaker_id:02d}"
+                    next_speaker_id += 1
+                speaker = speaker_map[segment.speaker]
+                start = segment.start + offset
+                end = segment.end + offset
+                transcript_parts.append(
+                    f"[{start:.3f}][{speaker}]{segment.text}[{end:.3f}]"
+                )
+
+        return TranscriptionResult(
+            text="".join(transcript_parts),
+            prompt_len=total_prompt_tokens,
+            generated_tokens=total_generated_tokens,
+            elapsed_sec=total_elapsed,
+            model=self.model_runner.model_path,
+            audio=str(source),
+            decoding=job.decoding,
+            temperature=job.temperature,
+        )
+
     def _process_job(self, job: JobRecord) -> None:
         try:
             def update(status: str, progress: float | None, generated_tokens: int | None = None) -> None:
@@ -382,15 +510,7 @@ class JobManager:
                 save = generated_tokens is None or self._should_save_live_progress(job.id)
                 self._set_status(job, status, progress if progress is not None else job.progress, save=save)
 
-            result = self.model_runner.transcribe(
-                job.input_path,
-                prompt=job.inference_prompt,
-                max_length=job.max_length,
-                max_new_tokens=job.max_new_tokens,
-                decoding=job.decoding,
-                temperature=job.temperature,
-                status_callback=update,
-            )
+            result = self._transcribe_job_media(job, update)
             job.generated_tokens = result.generated_tokens
             self._set_status(job, "postprocessing", 0.85, error=None)
             job.raw_transcript_path.write_text(result.text, encoding="utf-8")
