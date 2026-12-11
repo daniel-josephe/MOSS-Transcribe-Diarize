@@ -74,6 +74,8 @@ http://127.0.0.1:7860
 
 Upload an audio or video file, run transcription, review the resulting segments, and export the available subtitle formats.
 
+Media longer than five minutes is automatically split into five-minute audio chunks and transcribed sequentially. The app combines the chunk transcripts into one result and shifts timestamps to match the original media. Speaker IDs are made unique between chunks because the model cannot guarantee that speaker labels from separate inference runs refer to the same person.
+
 Keep the terminal window open while the application is running. Press `Ctrl+C` in the terminal to stop the server.
 
 ## 6. Troubleshooting
