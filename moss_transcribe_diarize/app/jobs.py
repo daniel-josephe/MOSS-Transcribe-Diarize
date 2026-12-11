@@ -56,6 +56,7 @@ class JobRecord:
     model: str | None = None
     prompt_len: int | None = None
     generated_tokens: int | None = None
+    was_truncated: bool | None = None
     elapsed_sec: float | None = None
     subtitle_style: dict[str, Any] = field(default_factory=dict)
 
@@ -85,11 +86,13 @@ class JobRecord:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
-        possibly_truncated = (
-            self.generated_tokens is not None
-            and self.max_new_tokens > 0
-            and self.generated_tokens >= self.max_new_tokens
-        )
+        possibly_truncated = self.was_truncated
+        if possibly_truncated is None:
+            possibly_truncated = (
+                self.generated_tokens is not None
+                and self.max_new_tokens > 0
+                and self.generated_tokens >= self.max_new_tokens
+            )
         data["inference"] = {
             "prompt": self.inference_prompt,
             "max_length": self.max_length,
@@ -135,6 +138,7 @@ class JobRecord:
             model=data.get("model"),
             prompt_len=data.get("prompt_len"),
             generated_tokens=data.get("generated_tokens"),
+            was_truncated=data.get("was_truncated"),
             elapsed_sec=data.get("elapsed_sec"),
             subtitle_style=dict(data.get("subtitle_style") or {}),
         )
@@ -442,6 +446,7 @@ class JobManager:
         total_prompt_tokens = 0
         total_generated_tokens = 0
         total_elapsed = 0.0
+        job.was_truncated = False
         next_speaker_id = 1
 
         for chunk_index, chunk_path in enumerate(chunks):
@@ -473,6 +478,9 @@ class JobManager:
             total_prompt_tokens += result.prompt_len
             total_generated_tokens += result.generated_tokens
             total_elapsed += result.elapsed_sec
+            job.was_truncated = job.was_truncated or (
+                result.generated_tokens >= job.max_new_tokens
+            )
 
             # Speaker labels are local to each independent model run. Give each
             # chunk a distinct ID range rather than falsely merging identities.
